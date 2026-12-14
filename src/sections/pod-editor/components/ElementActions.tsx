@@ -14,14 +14,14 @@ interface ElementActionsProps {
   onSendToSide?: (side: number, copy?: boolean) => void
 }
 
-/** Footer of the element settings: reset to how it was added, or remove it. Sticks to the sidebar bottom. */
+/** Footer of the element settings: reset to how it was added, or remove it. Pinned below the panel's scroll area. */
 export default function ElementActions({
   kind, locked, canReset, onReset, onDelete, onDuplicate, sides = [], currentSide = 0, onSendToSide,
 }: ElementActionsProps) {
   const noun = kind
   const others = sides.map((name, i) => ({ name, i })).filter((s) => s.i !== currentSide)
   return (
-    <div className="sticky bottom-0 z-10 mt-auto border-t border-line bg-surface/95 px-4 py-3 backdrop-blur">
+    <div className="shrink-0 border-t border-line bg-surface px-4 py-3">
       {onSendToSide && others.length > 0 && (
         <div className="mb-2.5 flex flex-col gap-1.5">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">Send to side</span>

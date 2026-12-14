@@ -2,17 +2,18 @@
 
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { flushSync } from 'react-dom'
-import { ActiveSelection, Canvas, FabricImage, IText, FabricObject, Rect, Point, Shadow, filters, util, getFilterBackend } from 'fabric'
+import { ActiveSelection, Canvas, FabricImage, IText, FabricObject, Path, Rect, Point, Shadow, util, getFilterBackend } from 'fabric'
 import type {
   PsdTemplate, MockupPsd, LayerInfo, SelectedObjectProps, EditorTool,
-  ObjectStyleProps, TextStyleProps, ImageStyleProps, ShapeStyleProps,
+  ObjectStyleProps, TextStyleProps, ImageStyleProps, ShapeStyleProps, DrawingStyleProps,
+  BrushSettings, CropRect,
 } from './types'
 import {
   CANVAS_WIDTH, CANVAS_HEIGHT, PX_PER_INCH, MOCKUP_FIT_RATIO, THUMBNAIL_SCALE,
   DEFAULT_FONT_SIZE, DEFAULT_FONT_FAMILY, MIN_ZOOM, MAX_ZOOM, ZOOM_STEP, STAGE_PADDING,
   NUDGE_PX, NUDGE_PX_LARGE, PRINT_AREA_STROKE,
 } from './constants'
-import { IcChevronRight, IcElements, IcLayers, IcMockup, IcPalette, IcSliders, IcText, IcTransform, IcUpload } from '@/components/icons'
+import { IcBrush, IcChevronRight, IcCrop, IcElements, IcLayers, IcMockup, IcPalette, IcSliders, IcText, IcTransform, IcUpload } from '@/components/icons'
 import { fillColor } from './utils/psd-parser'
 import { parseTemplateFile, sideRenderer } from './utils/template'
 import { useEditorHistory } from './hooks/useEditorHistory'
@@ -29,6 +30,8 @@ import ZoomBar from './components/ZoomBar'
 import UploadProgress from './components/UploadProgress'
 import StylePanel from './components/StylePanel'
 import ConfirmDialog, { type ConfirmOptions } from './components/ConfirmDialog'
+import CropDialog, { type CropTarget } from './components/CropDialog'
+import BrushBar from './components/BrushBar'
 import PreviewDialog, { type PreviewTarget } from './components/PreviewDialog'
 import MockupPanel from './components/MockupPanel'
 import ElementsPanel from './components/ElementsPanel'
@@ -43,6 +46,10 @@ import { printAreaStrokeFor } from './utils/contrast'
 import { clampIntoBox, installBoundsConstraint } from './utils/bounds'
 import { rafThrottle, timeThrottle, downscaleDataUrl } from './utils/frame'
 import { applyCurve, canCurve, CURVE_KEY, getCurve, installCurvedTextBox } from './utils/curve'
+import { applyImageFilters, presetPreviews, readImageStyle } from './utils/image-filters'
+import {
+  applyBrush, applyDrawingStyle, DEFAULT_BRUSH, DRAWING_KEY, finishDrawing, isDrawing, readDrawingStyle,
+} from './utils/drawing'
 
 const LIVE_PROPS_INTERVAL = 80
 /** Print-area render for mockups: × PSD resolution, capped in pixels */
@@ -58,6 +65,38 @@ const PANEL_MOTION_MS = 280
 const PANEL_MOTION = `${PANEL_MOTION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
 /** Quiet time after the stage's last resize before Fabric re-renders at the new size */
 const RESIZE_SETTLE_MS = 90
+
+// Panel auto-scroll (see scrollPanelTo)
+/** How long to wait for the target to render */
+const PANEL_SCROLL_WAIT_MS = 800
+/** Share of the remaining distance covered per frame */
+const PANEL_SCROLL_EASE = 0.3
+/** Keep following at least this long: sections unfold over ~200ms */
+const PANEL_SCROLL_MIN_MS = 450
+const PANEL_SCROLL_MAX_MS = 1500
+/** Frames at rest before it's considered settled */
+const PANEL_SCROLL_STABLE_FRAMES = 6
+/** Space left above a panel target scrolled to the top */
+const PANEL_SCROLL_GAP = 12
+
+/** Pulses a ring around a panel control the user was just sent to. */
+function flashElement(el: HTMLElement) {
+  el.animate(
+    [
+      { boxShadow: '0 0 0 0 rgba(35,160,107,0.55)' },
+      { boxShadow: '0 0 0 7px rgba(35,160,107,0)' },
+    ],
+    { duration: 700, iterations: 2, easing: 'ease-out', delay: 250 },
+  )
+}
+
+// ── Quick actions floating by the selected image ──
+const QUICK_ACTIONS_HEIGHT = 42
+const QUICK_ACTIONS_GAP = 14
+/** Clearance for the rotate handle when the bar sits above the image */
+const QUICK_ACTIONS_ABOVE_OFFSET = 30
+/** Size readout / side tabs / zoom bar along the stage bottom */
+const STAGE_BOTTOM_UI = 72
 
 /** Viewport transform that fits the artboard, centered, into a w × h stage. */
 function fitTransform(w: number, h: number): [number, number, number, number, number, number] {
@@ -143,17 +182,27 @@ type OriginState = Record<string, unknown>
 
 // Persist editor metadata through toJSON/loadFromJSON (undo/redo) and clone()
 installCurvedTextBox()
-FabricObject.customProperties = ['_editorId', '_origin', '_hiResKey', EDITABLE_FILL_KEY, '_name', CURVE_KEY, '_side']
+FabricObject.customProperties = ['_editorId', '_origin', '_hiResKey', EDITABLE_FILL_KEY, '_name', CURVE_KEY, '_side', DRAWING_KEY]
 
 
 function isEditableShape(obj: FabricObject) {
   return !!(obj as FabricObject & Record<string, unknown>)[EDITABLE_FILL_KEY]
 }
 
+/** Image crop: which part of the source is shown */
+const CROP_KEYS = ['cropX', 'cropY', 'width', 'height'] as const
+
+function originKeys(obj: FabricObject): readonly string[] {
+  if (obj instanceof IText) return [...TRANSFORM_KEYS, ...TEXT_STYLE_KEYS]
+  if (obj instanceof FabricImage) return [...TRANSFORM_KEYS, ...CROP_KEYS]
+  if (isEditableShape(obj)) return [...TRANSFORM_KEYS, 'fill']
+  if (isDrawing(obj) && obj instanceof Path) return [...TRANSFORM_KEYS, 'stroke', 'strokeWidth']
+  return TRANSFORM_KEYS
+}
+
 function captureOrigin(obj: FabricObject) {
   const origin: OriginState = {}
-  const keys =
-    obj instanceof IText ? [...TRANSFORM_KEYS, ...TEXT_STYLE_KEYS] : isEditableShape(obj) ? [...TRANSFORM_KEYS, 'fill'] : TRANSFORM_KEYS
+  const keys = originKeys(obj)
   for (const key of keys) origin[key] = obj.get(key)
   ;(obj as unknown as { _origin: OriginState })._origin = origin
 }
@@ -364,42 +413,10 @@ function readTextStyle(t: IText): TextStyleProps {
   }
 }
 
-function findFilter<T>(img: FabricImage, ctor: new (...args: never[]) => T): T | undefined {
-  return img.filters.find((f) => f instanceof ctor) as T | undefined
-}
-
-function readImageStyle(img: FabricImage): ImageStyleProps {
-  const pct = (v: number | undefined) => Math.round((v ?? 0) * 100)
-  return {
-    kind: 'image',
-    brightness: pct(findFilter(img, filters.Brightness)?.brightness),
-    contrast: pct(findFilter(img, filters.Contrast)?.contrast),
-    saturation: pct(findFilter(img, filters.Saturation)?.saturation),
-    blur: pct(findFilter(img, filters.Blur)?.blur),
-    grayscale: !!findFilter(img, filters.Grayscale),
-    sepia: !!findFilter(img, filters.Sepia),
-    invert: !!findFilter(img, filters.Invert),
-    shadow: !!img.shadow,
-  }
-}
-
-function applyImageFilters(img: FabricImage, style: ImageStyleProps) {
-  const list: FabricImage['filters'] = []
-  if (style.brightness) list.push(new filters.Brightness({ brightness: style.brightness / 100 }))
-  if (style.contrast) list.push(new filters.Contrast({ contrast: style.contrast / 100 }))
-  if (style.saturation) list.push(new filters.Saturation({ saturation: style.saturation / 100 }))
-  if (style.blur) list.push(new filters.Blur({ blur: style.blur / 100 }))
-  if (style.grayscale) list.push(new filters.Grayscale())
-  if (style.sepia) list.push(new filters.Sepia())
-  if (style.invert) list.push(new filters.Invert())
-  img.filters = list
-  img.applyFilters()
-  img.set('shadow', style.shadow ? new Shadow(SOFT_SHADOW) : null)
-}
-
 function readObjectStyle(obj: FabricObject): ObjectStyleProps | null {
   if (obj instanceof IText) return readTextStyle(obj)
   if (obj instanceof FabricImage) return readImageStyle(obj)
+  if (isDrawing(obj)) return readDrawingStyle(obj)
   if (isEditableShape(obj)) {
     return { kind: 'shape', fill: typeof obj.fill === 'string' ? obj.fill : '#5f5b45', shadow: !!obj.shadow }
   }
@@ -461,6 +478,19 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
   /** Selected color per print side (index → color name) */
   const [colorByArea, setColorByArea] = useState<Record<number, string>>({})
   const [confirmOptions, setConfirmOptions] = useState<ConfirmOptions | null>(null)
+  /** Thumbnails of the selected image under each filter preset */
+  const [imagePreviews, setImagePreviews] = useState<string[] | null>(null)
+  const [cropTarget, setCropTarget] = useState<CropTarget | null>(null)
+  /** Selected image's bounds (artboard px) — anchors its quick actions on the stage */
+  const [quickActionBounds, setQuickActionBounds] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
+  /** While an element is dragged / scaled / rotated the quick actions step aside */
+  const [isTransforming, setIsTransforming] = useState(false)
+  const transformingRef = useRef(false)
+  const [stageHeight, setStageHeight] = useState(0)
+  const [brush, setBrush] = useState<BrushSettings>(DEFAULT_BRUSH)
+  const brushRef = useRef(brush)
+  /** Canvas listeners are bound once; double-click calls the latest crop opener through this */
+  const openCropRef = useRef<() => void>(() => {})
 
   const { task: uploadTask, run: runUpload } = useUploadProgress()
 
@@ -563,6 +593,8 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       setSelectedObjectProps(null)
       setStyleProps(null)
       setSelectedLayerId(null)
+      setImagePreviews(null)
+      setQuickActionBounds(null)
       return
     }
     // Measure in artboard units, independent of the current viewport zoom.
@@ -582,6 +614,13 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       modified: isModifiedFromOrigin(activeObj),
     })
     setStyleProps(readObjectStyle(activeObj))
+    // Cached per image: only (re)rendered when another image is selected or its crop changed
+    setImagePreviews(activeObj instanceof FabricImage ? presetPreviews(activeObj) : null)
+    setQuickActionBounds(
+      activeObj instanceof FabricImage && !isLocked(activeObj)
+        ? { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height }
+        : null,
+    )
     setSelectedLayerId(getObjectId(activeObj))
   }, [])
 
@@ -767,9 +806,34 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       }
       liveLayersUpdate()
     })
-    canvas.on('object:moving', livePropsUpdate)
-    canvas.on('object:scaling', livePropsUpdate)
-    canvas.on('object:rotating', livePropsUpdate)
+    // A finished brush stroke becomes a regular element of the side being drawn on
+    canvas.on('path:created', ({ path }) => {
+      const obj = path as FabricObject
+      finishDrawing(obj, brushRef.current)
+      setObjectId(obj, ++idCounter.current)
+      captureOrigin(obj)
+      obj.setCoords()
+      refreshLayers()
+      saveSnapshot()
+    })
+    // Double-click an image to crop it
+    canvas.on('mouse:dblclick', ({ target }) => {
+      if (target instanceof FabricImage && isUserObject(target)) openCropRef.current()
+    })
+    const startTransform = () => {
+      livePropsUpdate()
+      if (transformingRef.current) return
+      transformingRef.current = true
+      setIsTransforming(true)
+    }
+    canvas.on('object:moving', startTransform)
+    canvas.on('object:scaling', startTransform)
+    canvas.on('object:rotating', startTransform)
+    canvas.on('mouse:up', () => {
+      if (!transformingRef.current) return
+      transformingRef.current = false
+      setIsTransforming(false)
+    })
 
     installSnapping(canvas, {
       width: CANVAS_WIDTH,
@@ -832,6 +896,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       flushSync(syncViewNow)
     }
     const observer = new ResizeObserver(() => {
+      setStageHeight(stage.clientHeight)
       if (firstResize) {
         firstResize = false
         canvas.setDimensions({ width: stage.clientWidth, height: stage.clientHeight })
@@ -1039,28 +1104,110 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       return true
     }
   })
-  /** Reopen the side panel, optionally scrolled to (and expanding) one section. */
-  const openPanel = useCallback((sectionId?: string) => {
-    if (sectionId) expandPanelSection(sectionId)
-    try {
-      localStorage.setItem('pod-editor:panel', 'open')
-    } catch {}
-    setPanelOpen(true)
-    if (sectionId) {
-      requestAnimationFrame(() =>
-        document.querySelector(`[data-panel-section="${sectionId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
-      )
+  const panelScrollRef = useRef<HTMLDivElement>(null)
+  const panelScrollAnim = useRef<(() => void) | null>(null)
+  /** Room added below the panel content so a target near the end can still reach the top */
+  const panelSpacerRef = useRef<HTMLDivElement>(null)
+  /** Once the user scrolls the added room out of view it's dropped (invisibly) */
+  const handlePanelScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const spacer = panelSpacerRef.current
+    const el = e.currentTarget
+    if (spacer?.offsetHeight && el.scrollTop + el.clientHeight <= el.scrollHeight - spacer.offsetHeight) {
+      spacer.style.height = '0px'
     }
   }, [])
-  /** After adding an element: show the panel and bring its settings (already selected) into view. */
+  /**
+   * Brings `selector` to the top of the panel's scroll area and keeps it there while the layout
+   * settles. The browser's smooth scroll fixes its destination up front, but right after an action
+   * the panel is still changing (the target mounting, sections unfolding, the layer list growing,
+   * thumbnails arriving), so the destination is recomputed every frame instead. The target is
+   * re-queried each frame too, so a section that's replaced mid-way is followed. Any wheel / touch /
+   * click in the panel hands control back to the user. Optionally pulses the target.
+   */
+  const scrollPanelTo = useCallback((selector: string, opts: { flash?: boolean } = {}) => {
+    panelScrollAnim.current?.()
+    const start = performance.now()
+    const ease = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : PANEL_SCROLL_EASE
+    let raf = 0
+    let flashed = false
+    let stableFrames = 0
+    let scroller: HTMLDivElement | null = null
+    const userEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const
+    const stop = () => {
+      cancelAnimationFrame(raf)
+      userEvents.forEach((type) => scroller?.removeEventListener(type, stop))
+      if (panelScrollAnim.current === stop) panelScrollAnim.current = null
+    }
+    const step = () => {
+      const elapsed = performance.now() - start
+      if (!scroller && panelScrollRef.current) {
+        scroller = panelScrollRef.current
+        userEvents.forEach((type) => scroller!.addEventListener(type, stop, { passive: true }))
+      }
+      const el = scroller?.querySelector<HTMLElement>(selector)
+      if (!scroller || !el) {
+        if (elapsed < PANEL_SCROLL_WAIT_MS) raf = requestAnimationFrame(step)
+        else stop()
+        return
+      }
+      if (opts.flash && !flashed) {
+        flashed = true
+        flashElement(el)
+      }
+      const offset = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      const wanted = scroller.scrollTop + offset - PANEL_SCROLL_GAP
+      const spacer = panelSpacerRef.current
+      if (spacer) {
+        // Just enough extra room for `wanted` to be reachable
+        const spacerH = spacer.offsetHeight
+        const room = Math.max(0, Math.ceil(wanted - (scroller.scrollHeight - spacerH - scroller.clientHeight)))
+        if (room !== spacerH) spacer.style.height = `${room}px`
+      }
+      const max = scroller.scrollHeight - scroller.clientHeight
+      const desired = Math.max(0, Math.min(max, wanted))
+      const diff = desired - scroller.scrollTop
+      if (Math.abs(diff) < 1) stableFrames++
+      else {
+        stableFrames = 0
+        // Whole-pixel steps: browsers round scrollTop, so sub-pixel steps would stall short of the target
+        scroller.scrollTop += Math.abs(diff) <= 2 ? diff : Math.sign(diff) * Math.max(1, Math.round(Math.abs(diff) * ease))
+      }
+      const settled = stableFrames >= PANEL_SCROLL_STABLE_FRAMES && elapsed > PANEL_SCROLL_MIN_MS
+      if (settled || elapsed > PANEL_SCROLL_MAX_MS) stop()
+      else raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+    panelScrollAnim.current = stop
+  }, [])
+  useEffect(() => () => panelScrollAnim.current?.(), [])
+
+  /**
+   * Reopen the side panel, optionally scrolled to (and expanding) one section, or to one
+   * control inside it (`anchor`: its data-panel-anchor), which is brought to the top and (by default) pulsed.
+   */
+  const openPanel = useCallback(
+    (sectionId?: string, anchor?: string, flash = true) => {
+      if (sectionId) expandPanelSection(sectionId)
+      try {
+        localStorage.setItem('pod-editor:panel', 'open')
+      } catch {}
+      setPanelOpen(true)
+      if (anchor) scrollPanelTo(`[data-panel-anchor="${anchor}"]`, { flash })
+      else if (sectionId) scrollPanelTo(`[data-panel-section="${sectionId}"]`)
+    },
+    [scrollPanelTo],
+  )
+  /**
+   * After adding an element (image, text, library item, paste): show the panel with the new
+   * element's settings at the top — its style section, or position for elements without one.
+   * Style comes first in the panel, so the selector finds it whenever it's there.
+   */
   const revealSettings = useCallback(() => {
+    expandPanelSection('style')
     expandPanelSection('position')
-    // Wait for the selection's style / position sections to render before scrolling to them
-    requestAnimationFrame(() => {
-      const id = document.querySelector('[data-panel-section="style"]') ? 'style' : 'position'
-      openPanel(id)
-    })
-  }, [openPanel])
+    openPanel()
+    scrollPanelTo('[data-panel-section="style"], [data-panel-section="position"]')
+  }, [openPanel, scrollPanelTo])
   // Panels stay mounted through their closing slide
   const elementsMounted = usePresence(elementsOpen, PANEL_MOTION_MS)
   const panelMounted = usePresence(panelOpen, PANEL_MOTION_MS)
@@ -1073,6 +1220,42 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       return !open
     })
   }, [])
+
+  // ── Tool switching ──
+
+  const handleToolChange = useCallback(
+    (tool: EditorTool) => {
+      setActiveTool(tool)
+      const canvas = fabricRef.current
+      panModeRef.current = tool === 'pan'
+      if (!canvas) return
+      // In pan mode Fabric must not select or drag objects; in draw mode every drag is a stroke
+      canvas.selection = tool === 'select'
+      canvas.skipTargetFind = tool === 'pan'
+      canvas.isDrawingMode = tool === 'draw'
+      if (tool === 'draw') applyBrush(canvas, brushRef.current)
+      if (tool !== 'select') canvas.discardActiveObject()
+      canvas.requestRenderAll()
+    },
+    [],
+  )
+
+  // ── Left sidebar: Image / Text add content (one-shot), Draw / Library are modes ──
+  // Draw and Library exclude each other: picking one ends the other. Adding anything
+  // (image, text, library element, pasted copy) returns to the Select tool so the new
+  // element can be moved / edited right away instead of being drawn over.
+
+  const toggleDraw = useCallback(() => {
+    if (activeTool === 'draw') return handleToolChange('select')
+    setElementsOpen(false)
+    handleToolChange('draw')
+  }, [activeTool, handleToolChange])
+
+  const toggleElements = useCallback(() => {
+    if (!elementsOpen && activeTool === 'draw') handleToolChange('select')
+    setElementsOpen((v) => !v)
+  }, [elementsOpen, activeTool, handleToolChange])
+
 
   const handleImportImage = useCallback(() => fileInputRef.current?.click(), [])
 
@@ -1102,6 +1285,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
           }
           setObjectId(image, ++idCounter.current)
           captureOrigin(image)
+          handleToolChange('select')
           canvas.add(image)
           canvas.setActiveObject(image)
           commit({ layers: true })
@@ -1111,7 +1295,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
         console.error('Failed to load image:', err)
       }
     },
-    [commit, runUpload, getPlacementBox, placeCentered, revealSettings],
+    [commit, runUpload, getPlacementBox, placeCentered, revealSettings, handleToolChange],
   )
 
   const handleFileSelected = useCallback(
@@ -1136,11 +1320,12 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     placeCentered(text)
     setObjectId(text, ++idCounter.current)
     captureOrigin(text)
+    handleToolChange('select')
     canvas.add(text)
     canvas.setActiveObject(text)
     commit({ layers: true })
     revealSettings()
-  }, [commit, placeCentered, revealSettings])
+  }, [commit, placeCentered, revealSettings, handleToolChange])
 
   /** Adds a library element, sized to ~60% of the print area and centered in it. */
   const handleAddElement = useCallback(
@@ -1172,13 +1357,14 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
         captureOrigin(obj)
         canvas.add(obj)
       }
+      handleToolChange('select')
       // A multi-line preset is selected as a set, so it moves together but each line stays editable
       canvas.setActiveObject(parts.length > 1 ? new ActiveSelection(parts, { canvas }) : parts[0])
       canvas.requestRenderAll()
       commit({ layers: true })
       revealSettings()
     },
-    [commit, getPlacementBox, revealSettings],
+    [commit, getPlacementBox, revealSettings, handleToolChange],
   )
 
   // ── Style actions ──
@@ -1216,7 +1402,9 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     (patch: Partial<ImageStyleProps>) =>
       withActive((obj) => {
         if (!(obj instanceof FabricImage)) return
-        applyImageFilters(obj, { ...readImageStyle(obj), ...patch })
+        const next = { ...readImageStyle(obj), ...patch }
+        applyImageFilters(obj, next)
+        obj.set('shadow', next.shadow ? new Shadow(SOFT_SHADOW) : null)
       }, { layers: true }),
     [withActive],
   )
@@ -1231,9 +1419,66 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     [withActive],
   )
 
+  const applyDrawing = useCallback(
+    (patch: Partial<DrawingStyleProps>) =>
+      withActive((obj) => {
+        if (!isDrawing(obj)) return
+        applyDrawingStyle(obj, patch)
+        if (patch.shadow !== undefined) obj.set('shadow', patch.shadow ? new Shadow(SOFT_SHADOW) : null)
+      }, { layers: true }),
+    [withActive],
+  )
+
   // Sliders fire on every pixel; filters + re-render are applied at most once per frame
   const handleTextStyle = useRafCallback(applyTextStyle)
   const handleImageStyle = useRafCallback(applyImageStyle)
+  const handleDrawingStyle = useRafCallback(applyDrawing)
+
+  // ── Crop ──
+
+  /** The single, unlocked image that crop applies to. */
+  const getCroppableImage = useCallback(() => {
+    const obj = fabricRef.current?.getActiveObject()
+    return obj instanceof FabricImage && isUserObject(obj) && !isLocked(obj) ? obj : null
+  }, [isUserObject])
+
+  const openCrop = useCallback(() => {
+    const img = getCroppableImage()
+    if (!img) return
+    const { width, height } = img.getOriginalSize()
+    setCropTarget({
+      src: img.getSrc(),
+      width,
+      height,
+      crop: { x: img.cropX, y: img.cropY, w: img.width, h: img.height },
+      flipX: !!img.flipX,
+      flipY: !!img.flipY,
+    })
+    // Behind the dialog the panel moves to the Crop button, so it's found there next time
+    openPanel('style', 'crop', false)
+  }, [getCroppableImage, openPanel])
+  useEffect(() => {
+    openCropRef.current = openCrop
+  }, [openCrop])
+
+  /** Shows only `crop` of the image, leaving the kept part exactly where it was on the canvas. */
+  const handleApplyCrop = useCallback(
+    (crop: CropRect) =>
+      withActive((obj) => {
+        if (!(obj instanceof FabricImage)) return
+        // Offset of the new crop's center from the current one, in the image's own space
+        const dx = crop.x + crop.w / 2 - (obj.cropX + obj.width / 2)
+        const dy = crop.y + crop.h / 2 - (obj.cropY + obj.height / 2)
+        const center = util.transformPoint(new Point(dx, dy), obj.calcTransformMatrix())
+        obj.set({ cropX: crop.x, cropY: crop.y, width: crop.w, height: crop.h })
+        obj.setPositionByOrigin(center, 'center', 'center')
+      }, { layers: true }),
+    [withActive],
+  )
+  const closeCrop = useCallback(() => {
+    setCropTarget(null)
+    scrollPanelTo('[data-panel-anchor="crop"]', { flash: true })
+  }, [scrollPanelTo])
 
   const handleDelete = useCallback(() => {
     const canvas = fabricRef.current
@@ -1261,11 +1506,12 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
         captureOrigin(copy)
         canvas.add(copy)
       }
+      handleToolChange('select')
       canvas.setActiveObject(copies.length > 1 ? new ActiveSelection(copies, { canvas }) : copies[0])
       canvas.requestRenderAll()
       commit({ layers: true })
     },
-    [commit],
+    [commit, handleToolChange],
   )
 
   /** Clones of the selection with absolute (canvas) transforms; a multi-selection is split up. */
@@ -1580,6 +1826,29 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     [printAreas, renderSide, templateName],
   )
 
+  /** Puts a PNG on the system clipboard: the full design or one side's print file. */
+  const handleCopyImage = useCallback(
+    async (target: 'full' | number) => {
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+        throw new Error('Clipboard images are not supported in this browser')
+      }
+      // The blob is handed over as a promise right away: Safari only allows clipboard
+      // writes started synchronously inside the click
+      const blob = new Promise<Blob>((resolve, reject) => {
+        let url: string
+        if (target === 'full') url = renderDesign()
+        else {
+          fabricRef.current?.discardActiveObject()
+          url = renderSide(target)
+        }
+        if (!url) return reject(new Error('Nothing to copy'))
+        fetch(url).then((res) => res.blob()).then(resolve, reject)
+      })
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+    },
+    [renderDesign, renderSide],
+  )
+
   const handleUploadMockupClick = useCallback(() => {
     previewAfterUpload.current = false
     mockupInputRef.current?.click()
@@ -1752,11 +2021,12 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       const canvas = fabricRef.current
       const obj = findObject(id)
       if (!canvas || !obj || obj.visible === false) return
+      handleToolChange('select')
       canvas.setActiveObject(obj)
       canvas.renderAll()
       refreshSelectedProps()
     },
-    [findObject, refreshSelectedProps],
+    [findObject, refreshSelectedProps, handleToolChange],
   )
 
   const handleDeleteLayer = useCallback(
@@ -1792,22 +2062,13 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     [findObject, toggleLockFor],
   )
 
-  // ── Tool switching ──
-
-  const handleToolChange = useCallback(
-    (tool: EditorTool) => {
-      setActiveTool(tool)
-      const canvas = fabricRef.current
-      panModeRef.current = tool === 'pan'
-      if (!canvas) return
-      // In pan mode Fabric must not select or drag objects
-      canvas.selection = tool !== 'pan'
-      canvas.skipTargetFind = tool === 'pan'
-      if (tool === 'pan') canvas.discardActiveObject()
-      canvas.requestRenderAll()
-    },
-    [],
-  )
+  const handleBrushChange = useCallback((patch: Partial<BrushSettings>) => {
+    const next = { ...brushRef.current, ...patch }
+    brushRef.current = next
+    setBrush(next)
+    const canvas = fabricRef.current
+    if (canvas?.isDrawingMode) applyBrush(canvas, next)
+  }, [])
 
   // ── Template switching ──
 
@@ -2034,8 +2295,11 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       if (e.shiftKey && key === 'r') return run(handleResetElement)
       if (key === 'r') return run(handleRotate)
       if (key === 't') return run(handleAddText)
-      if (key === 'e') return run(() => setElementsOpen((v) => !v))
+      if (key === 'e') return run(toggleElements)
       if (key === 'i') return run(handleImportImage)
+      if (key === 'b') return run(toggleDraw)
+      if (key === 'c') return run(openCrop)
+      if (key === 'escape' && activeTool === 'draw') return run(() => handleToolChange('select'))
       if (key === 'escape' && elementsOpen && !fabricRef.current?.getActiveObject()) return run(() => setElementsOpen(false))
       if (key === 'escape') {
         return run(() => {
@@ -2057,6 +2321,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     handleZoomOut, handleBringToFront, handleBringForward, handleSendToBack, handleSendBackward,
     handleDelete, handleFlipH, handleFlipV, fitToScreen, handleToolChange, handleRotate,
     handleAddText, handleImportImage, handleNudge, handleResetElement, elementsOpen, togglePanel,
+    toggleDraw, toggleElements, openCrop, activeTool,
   ])
 
   const railItems: RailItem[] = [
@@ -2066,8 +2331,12 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
     ...(styleProps
       ? [{
           id: 'style',
-          label: styleProps.kind === 'text' ? 'Text style' : styleProps.kind === 'shape' ? 'Shape style' : 'Image adjustments',
-          icon: styleProps.kind === 'text' ? <IcText className="h-4 w-4" /> : styleProps.kind === 'shape' ? <IcElements className="h-4 w-4" /> : <IcSliders className="h-4 w-4" />,
+          label: { text: 'Text style', shape: 'Shape style', drawing: 'Drawing', image: 'Image adjustments' }[styleProps.kind],
+          icon:
+            styleProps.kind === 'text' ? <IcText className="h-4 w-4" />
+            : styleProps.kind === 'shape' ? <IcElements className="h-4 w-4" />
+            : styleProps.kind === 'drawing' ? <IcBrush className="h-4 w-4" />
+            : <IcSliders className="h-4 w-4" />,
           highlight: true,
         }]
       : []),
@@ -2097,6 +2366,8 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
         onRotate={handleRotate}
         canReset={!!selectedObjectProps?.modified}
         onReset={handleResetElement}
+        canCrop={styleProps?.kind === 'image' && !selectedObjectProps?.locked}
+        onCrop={openCrop}
         onFit={handleFit}
         onFill={handleFill}
         onDuplicate={handleDuplicate}
@@ -2108,6 +2379,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
         onDelete={handleDelete}
         onExport={handleExport}
         onExportPrintArea={handleExportPrintArea}
+        onCopyImage={handleCopyImage}
         printAreaNames={printAreas.map((area) => area.name)}
         activeAreaIndex={activeAreaIndex}
         onPreview={handlePreview}
@@ -2121,7 +2393,9 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
           onImportImage={handleImportImage}
           onAddText={handleAddText}
           elementsOpen={elementsOpen}
-          onToggleElements={() => setElementsOpen((v) => !v)}
+          onToggleElements={toggleElements}
+          drawing={activeTool === 'draw'}
+          onToggleDraw={toggleDraw}
         />
         {/* Library slides in from the sidebar; the stage narrows along with it */}
         <div
@@ -2194,6 +2468,50 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
             </div>
           )}
 
+          {activeTool === 'draw' && (
+            <div data-stage-ui className="pointer-events-none absolute inset-x-0 top-4 z-20 flex justify-center px-4">
+              <div className="pointer-events-auto">
+                <BrushBar settings={brush} onChange={handleBrushChange} onDone={() => handleToolChange('select')} />
+              </div>
+            </div>
+          )}
+
+          {quickActionBounds && !isTransforming && !isPanning && activeTool === 'select' && !cropTarget && (() => {
+            const b = quickActionBounds
+            const centerX = view.x + (b.left + b.width / 2) * view.zoom
+            // Below the image (the rotate handle sits above it); flipped above when there's no room
+            const below = view.y + (b.top + b.height) * view.zoom + QUICK_ACTIONS_GAP
+            const fitsBelow = below + QUICK_ACTIONS_HEIGHT < stageHeight - STAGE_BOTTOM_UI
+            const top = fitsBelow ? below : view.y + b.top * view.zoom - QUICK_ACTIONS_GAP - QUICK_ACTIONS_ABOVE_OFFSET - QUICK_ACTIONS_HEIGHT
+            return (
+              <div
+                data-stage-ui
+                className="absolute z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-xl border border-line bg-surface p-1 shadow-float animate-[fade-in_120ms_ease-out]"
+                style={{ left: centerX, top: Math.max(8, top) }}
+              >
+                <Tooltip label="Crop image" description="Or double-click the image" shortcut="C" side={fitsBelow ? 'bottom' : 'top'}>
+                  <button
+                    onClick={openCrop}
+                    className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-semibold text-ink transition-colors hover:bg-accent-soft hover:text-accent"
+                  >
+                    <IcCrop className="h-4 w-4" />
+                    Crop
+                  </button>
+                </Tooltip>
+                <span className="h-4 w-px bg-line-strong" />
+                <Tooltip label="Filters & adjustments" side={fitsBelow ? 'bottom' : 'top'}>
+                  <button
+                    onClick={() => openPanel('style', 'filters')}
+                    className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-semibold text-ink transition-colors hover:bg-accent-soft hover:text-accent"
+                  >
+                    <IcSliders className="h-4 w-4" />
+                    Filters
+                  </button>
+                </Tooltip>
+              </div>
+            )
+          })()}
+
           {uploadTask && (
             <div data-stage-ui className="absolute bottom-[72px] right-4 z-20">
               <UploadProgress task={uploadTask} />
@@ -2238,7 +2556,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
             <div
               aria-hidden={!panelOpen}
               inert={!panelOpen}
-              className="absolute inset-y-0 left-0 flex flex-col overflow-y-auto rounded-2xl border border-line bg-surface shadow-soft motion-reduce:transition-none"
+              className="absolute inset-y-0 left-0 flex flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-soft motion-reduce:transition-none"
               style={{
                 width: PANEL_WIDTH,
                 opacity: panelOpen ? 1 : 0,
@@ -2247,7 +2565,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
               }}
             >
               {/* Header with an obvious way to fold the panel away */}
-              <div className="sticky top-0 z-20 flex items-center justify-between border-b border-line/70 bg-surface/95 py-2 pl-4 pr-2 backdrop-blur">
+              <div className="flex shrink-0 items-center justify-between border-b border-line/70 bg-surface py-2 pl-4 pr-2">
                 <span className="text-[12px] font-semibold uppercase tracking-[0.14em] text-ink-subtle">Settings</span>
                 <Tooltip label="Hide side panel" description="More room for the editor" shortcut="Ctrl ." side="left">
                   <button
@@ -2260,50 +2578,61 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
                   </button>
                 </Tooltip>
               </div>
-              {/* Template-level: mockups, colors, layers */}
-              {printAreas.length > 0 && (
-                <MockupPanel
-                  mockups={mockups}
-                  onUpload={handleUploadMockupClick}
-                  onOpen={openPreview}
-                  onRemove={handleRemoveMockup}
+              {/* Only the middle scrolls: header and footer stay put, and so does the scrollbar */}
+              <div
+                ref={panelScrollRef}
+                onScroll={handlePanelScroll}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+              >
+                {/* Template-level: mockups, colors, layers */}
+                {printAreas.length > 0 && (
+                  <MockupPanel
+                    mockups={mockups}
+                    onUpload={handleUploadMockupClick}
+                    onOpen={openPreview}
+                    onRemove={handleRemoveMockup}
+                  />
+                )}
+                <PrintAreaColors
+                  colors={activeColors}
+                  selected={activeColorName}
+                  onSelect={(name) => setColorByArea((prev) => ({ ...prev, [activeAreaIndex]: name }))}
                 />
-              )}
-              <PrintAreaColors
-                colors={activeColors}
-                selected={activeColorName}
-                onSelect={(name) => setColorByArea((prev) => ({ ...prev, [activeAreaIndex]: name }))}
-              />
-              <LayerPanel
-                layers={layers}
-                selectedLayerId={selectedLayerId}
-                onSelectLayer={handleSelectLayer}
-                onDeleteLayer={handleDeleteLayer}
-                onToggleVisible={handleToggleVisible}
-                onToggleLock={handleToggleLayerLock}
-                onReorder={handleReorderLayer}
-              />
+                <LayerPanel
+                  layers={layers}
+                  selectedLayerId={selectedLayerId}
+                  onSelectLayer={handleSelectLayer}
+                  onDeleteLayer={handleDeleteLayer}
+                  onToggleVisible={handleToggleVisible}
+                  onToggleLock={handleToggleLayerLock}
+                  onReorder={handleReorderLayer}
+                />
 
-              {/* Selected element settings */}
-              {styleProps && (
-                <StylePanel
-                  style={styleProps}
-                  onTextChange={handleTextStyle}
-                  onImageChange={handleImageStyle}
-                  onShapeChange={handleShapeStyle}
-                />
-              )}
-              {selectedObjectProps && (
-                <PositionPanel
-                  objectProps={selectedObjectProps}
-                  relativeToPrintArea={!!activePrintArea}
-                  onPropChange={handlePropChange}
-                  onAlign={handleAlign}
-                />
-              )}
+                {/* Selected element settings */}
+                {styleProps && (
+                  <StylePanel
+                    style={styleProps}
+                    onTextChange={handleTextStyle}
+                    onImageChange={handleImageStyle}
+                    onShapeChange={handleShapeStyle}
+                    onDrawingChange={handleDrawingStyle}
+                    onCrop={openCrop}
+                    imagePreviews={imagePreviews}
+                  />
+                )}
+                {selectedObjectProps && (
+                  <PositionPanel
+                    objectProps={selectedObjectProps}
+                    relativeToPrintArea={!!activePrintArea}
+                    onPropChange={handlePropChange}
+                    onAlign={handleAlign}
+                  />
+                )}
+                <div ref={panelSpacerRef} aria-hidden />
+              </div>
               {selectedObjectProps && (
                 <ElementActions
-                  kind={styleProps?.kind === 'text' ? 'text' : styleProps?.kind === 'shape' || !styleProps ? 'element' : 'image'}
+                  kind={styleProps?.kind === 'text' ? 'text' : styleProps?.kind === 'image' ? 'image' : 'element'}
                   locked={selectedObjectProps.locked}
                   canReset={selectedObjectProps.modified}
                   onReset={handleResetElement}
@@ -2324,6 +2653,7 @@ export default function PodEditor({ template, onTemplateChange, onRemoveTemplate
       <input ref={mockupInputRef} type="file" accept=".psd" onChange={handleUploadMockup} className="hidden" />
 
       {confirmOptions && <ConfirmDialog options={confirmOptions} onClose={closeConfirm} />}
+      {cropTarget && <CropDialog target={cropTarget} onApply={handleApplyCrop} onClose={closeCrop} />}
       {preview && (
         <PreviewDialog
           templateName={templateName}

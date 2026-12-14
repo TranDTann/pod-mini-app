@@ -1,7 +1,8 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { IcCheck, IcChevronDown, IcDownload, IcImage, IcTransform } from '@/components/icons'
+import { IcAlert, IcCheck, IcChevronDown, IcClipboard, IcDownload, IcImage, IcTransform } from '@/components/icons'
+import { Tooltip } from './ui'
 
 type ExportKind = 'print' | 'full'
 
@@ -9,6 +10,8 @@ interface ExportMenuProps {
   onExportDesign: () => void
   /** Export the print-area design of these sides (one file each) */
   onExportPrintArea: (indexes: number[]) => void
+  /** Copy one PNG to the system clipboard: the full design, or one side's print file */
+  onCopy: (target: 'full' | number) => Promise<void>
   /** Print side names (empty when the template has no print area) */
   printAreas: string[]
   activeIndex: number
@@ -44,12 +47,18 @@ function Radio({ checked }: { checked: boolean }) {
  *   with a checkbox per print side.
  * - Full design: the whole artboard as seen in the editor (mockup + design).
  */
-export default function ExportMenu({ onExportDesign, onExportPrintArea, printAreas, activeIndex }: ExportMenuProps) {
+type CopyState = 'idle' | 'copying' | 'copied' | 'error'
+
+export default function ExportMenu({ onExportDesign, onExportPrintArea, onCopy, printAreas, activeIndex }: ExportMenuProps) {
   const hasPrintAreas = printAreas.length > 0
   const [open, setOpen] = useState(false)
   const [kind, setKind] = useState<ExportKind>(hasPrintAreas ? 'print' : 'full')
   const [sides, setSides] = useState<number[]>([activeIndex])
+  const [copyState, setCopyState] = useState<CopyState>('idle')
+  const copyTimer = useRef<number | undefined>(undefined)
   const rootRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
 
   useEffect(() => {
     if (!open) return
@@ -68,6 +77,7 @@ export default function ExportMenu({ onExportDesign, onExportPrintArea, printAre
       // Start from the side being edited each time
       setKind(hasPrintAreas ? 'print' : 'full')
       setSides(hasPrintAreas ? [Math.min(activeIndex, printAreas.length - 1)] : [])
+      setCopyState('idle')
     }
     setOpen((v) => !v)
   }
@@ -78,6 +88,23 @@ export default function ExportMenu({ onExportDesign, onExportPrintArea, printAre
 
   const canExport = kind === 'full' || sides.length > 0
   const exportLabel = kind === 'full' ? 'Download PNG' : sides.length > 1 ? `Download ${sides.length} PNGs` : 'Download PNG'
+
+  // The clipboard holds a single image
+  const canCopy = kind === 'full' || sides.length === 1
+
+  const copy = async () => {
+    if (!canCopy || copyState === 'copying') return
+    window.clearTimeout(copyTimer.current)
+    setCopyState('copying')
+    try {
+      await onCopy(kind === 'full' ? 'full' : sides[0])
+      setCopyState('copied')
+    } catch (err) {
+      console.error('Copy to clipboard failed:', err)
+      setCopyState('error')
+    }
+    copyTimer.current = window.setTimeout(() => setCopyState('idle'), 1800)
+  }
 
   const submit = () => {
     if (!canExport) return
@@ -188,14 +215,43 @@ export default function ExportMenu({ onExportDesign, onExportPrintArea, printAre
             </button>
           </div>
 
-          <button
-            onClick={submit}
-            disabled={!canExport}
-            className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-accent text-[13px] font-semibold text-white shadow-accent transition-all enabled:hover:bg-accent-hover enabled:active:scale-[0.98] disabled:opacity-50"
-          >
-            <IcDownload className="h-4 w-4" />
-            {canExport ? exportLabel : 'Select at least one side'}
-          </button>
+          <div className="mt-3 flex gap-2">
+            <button
+              onClick={submit}
+              disabled={!canExport}
+              className="flex h-10 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-accent text-[13px] font-semibold text-white shadow-accent transition-all enabled:hover:bg-accent-hover enabled:active:scale-[0.98] disabled:opacity-50"
+            >
+              <IcDownload className="h-4 w-4" />
+              {canExport ? exportLabel : 'Select at least one side'}
+            </button>
+            <Tooltip
+              label={canCopy ? 'Copy image to clipboard' : 'Copy works with one side at a time'}
+              description={canCopy ? 'Paste it straight into chat, docs or another editor' : undefined}
+              side="bottom"
+            >
+              <button
+                onClick={copy}
+                disabled={!canCopy}
+                aria-live="polite"
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border px-3 text-[13px] font-semibold transition-all enabled:active:scale-[0.97] disabled:opacity-45 ${
+                  copyState === 'copied'
+                    ? 'border-accent-line bg-accent-soft text-accent'
+                    : copyState === 'error'
+                      ? 'border-danger/30 bg-danger-soft text-danger'
+                      : 'border-line bg-surface text-ink enabled:hover:bg-surface-2'
+                }`}
+              >
+                {copyState === 'copied' ? (
+                  <IcCheck className="h-4 w-4" />
+                ) : copyState === 'error' ? (
+                  <IcAlert className="h-4 w-4" />
+                ) : (
+                  <IcClipboard className="h-4 w-4" />
+                )}
+                {copyState === 'copied' ? 'Copied' : copyState === 'error' ? 'Failed' : copyState === 'copying' ? 'Copying…' : 'Copy'}
+              </button>
+            </Tooltip>
+          </div>
         </div>
       )}
     </div>

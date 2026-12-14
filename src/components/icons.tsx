@@ -209,3 +209,27 @@ export function IcSidebarRight({ className }: IconProps) {
 export function IcX({ className }: IconProps) {
   return <svg {...p} className={className}><path d="M18 6 6 18M6 6l12 12" /></svg>
 }
+/** Crop: two interlocking corner brackets */
+export function IcCrop({ className }: IconProps) {
+  return <svg {...p} className={className}><path d="M6 2.5V18h15.5" /><path d="M2.5 6H18v15.5" /></svg>
+}
+/** Draw: a pencil finishing a freehand squiggle */
+export function IcBrush({ className }: IconProps) {
+  return (
+    <svg {...p} className={className}>
+      <path d="M15.2 3.8a1.9 1.9 0 0 1 2.7 0l1.3 1.3a1.9 1.9 0 0 1 0 2.7L9.5 17.5 5 19l1.5-4.5z" fill={S} fillOpacity={0.15} />
+      <path d="m13.5 5.5 5 5" />
+      <path d="M3 21.5c2-1.6 3.6-1.6 5 0s3.2 1.6 5.5-.4" />
+    </svg>
+  )
+}
+/** Copy to clipboard: a clipboard with a sheet */
+export function IcClipboard({ className }: IconProps) {
+  return (
+    <svg {...p} className={className}>
+      <rect x="8.5" y="2.5" width="7" height="4" rx="1.2" />
+      <path d="M8.5 4.5H7a2.5 2.5 0 0 0-2.5 2.5v11.5A2.5 2.5 0 0 0 7 21h10a2.5 2.5 0 0 0 2.5-2.5V7A2.5 2.5 0 0 0 17 4.5h-1.5" />
+      <path d="M9 12h6M9 16h4" />
+    </svg>
+  )
+}
