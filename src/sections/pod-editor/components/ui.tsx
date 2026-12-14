@@ -246,12 +246,12 @@ export function SidebarButton({
       <button
         onClick={onClick}
         aria-pressed={active}
-        className={`group flex w-[54px] flex-col items-center gap-1 rounded-xl py-2 transition-colors duration-150 hover:text-accent ${
+        className={`group flex w-[54px] flex-col items-center gap-1 rounded-xl py-2 outline-none transition-colors duration-150 hover:text-accent ${
           active ? 'text-accent' : 'text-ink-muted'
         }`}
       >
         <span
-          className={`flex h-9 w-9 items-center justify-center rounded-xl transition-all duration-150 group-hover:shadow-soft group-active:scale-95 ${
+          className={`flex h-9 w-9 items-center justify-center rounded-xl transition-all duration-150 group-hover:shadow-soft group-focus-visible:ring-[3px] group-focus-visible:ring-accent-line group-active:scale-95 ${
             active ? 'bg-accent text-white shadow-accent group-hover:bg-accent-hover' : 'bg-surface-2 group-hover:bg-accent-soft'
           }`}
         >

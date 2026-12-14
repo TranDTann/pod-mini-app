@@ -79,7 +79,25 @@ export interface SelectedObjectProps {
   modified: boolean
 }
 
-export type EditorTool = 'select' | 'pan'
+export type EditorTool = 'select' | 'pan' | 'draw'
+
+/** Free-drawing brushes: pen/marker draw a path, spray/dots a group of dots */
+export type BrushKind = 'pen' | 'marker' | 'spray' | 'dots'
+
+export interface BrushSettings {
+  kind: BrushKind
+  color: string
+  /** Stroke width in artboard px */
+  size: number
+}
+
+/** Image crop in source pixels (the image's own, unscaled space) */
+export interface CropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
 
 export interface TextStyleProps {
   kind: 'text'
@@ -101,14 +119,27 @@ export interface TextStyleProps {
   canCurve: boolean
 }
 
+/** Color-matrix "film looks" applied before the adjustments */
+export type ImageLook = 'none' | 'vintage' | 'kodachrome' | 'technicolor' | 'polaroid' | 'brownie' | 'blackwhite'
+
 export interface ImageStyleProps {
   kind: 'image'
+  look: ImageLook
   /** -100..100 */
   brightness: number
   contrast: number
   saturation: number
+  vibrance: number
+  /** Hue rotation in degrees, -180..180 */
+  hue: number
+  /** 0..100 */
+  sharpen: number
   /** 0..100 */
   blur: number
+  /** 0..100 */
+  noise: number
+  /** Block size in px, 0 (off) or 2..40 */
+  pixelate: number
   grayscale: boolean
   sepia: boolean
   invert: boolean
@@ -122,7 +153,17 @@ export interface ShapeStyleProps {
   shadow: boolean
 }
 
-export type ObjectStyleProps = TextStyleProps | ImageStyleProps | ShapeStyleProps
+/** Free-hand drawing made with the brush tool */
+export interface DrawingStyleProps {
+  kind: 'drawing'
+  color: string
+  strokeWidth: number
+  /** Pen / marker strokes have a width; spray / dots don't */
+  hasStroke: boolean
+  shadow: boolean
+}
+
+export type ObjectStyleProps = TextStyleProps | ImageStyleProps | ShapeStyleProps | DrawingStyleProps
 
 export interface Bounds {
   left: number

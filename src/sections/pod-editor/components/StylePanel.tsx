@@ -1,7 +1,8 @@
-import type { ReactNode } from 'react'
-import { IcAlignLeft, IcAlignCenterH, IcAlignRight, IcElements, IcSliders, IcText } from '@/components/icons'
-import type { ImageStyleProps, ObjectStyleProps, ShapeStyleProps, TextStyleProps } from '../types'
+import { useState, type ReactNode } from 'react'
+import { IcAlignLeft, IcAlignCenterH, IcAlignRight, IcBrush, IcCrop, IcElements, IcSliders, IcText } from '@/components/icons'
+import type { DrawingStyleProps, ImageStyleProps, ObjectStyleProps, ShapeStyleProps, TextStyleProps } from '../types'
 import { LIBRARY_FONTS } from '../elements/library'
+import { IMAGE_PRESETS, matchesPreset } from '../utils/image-filters'
 import { PanelSection, Slider, SliderField, Tooltip, ValueInput } from './ui'
 
 const FONTS = [
@@ -14,9 +15,9 @@ const SWATCHES = ['#3b342d', '#ffffff', '#23a06b', '#e9b44c', '#8a9f6e', '#5b8db
 
 // ── Small building blocks ──
 
-function Row({ label, children, value }: { label: string; children: ReactNode; value?: ReactNode }) {
+function Row({ label, children, value, anchor }: { label: string; children: ReactNode; value?: ReactNode; anchor?: string }) {
   return (
-    <div>
+    <div data-panel-anchor={anchor} className={anchor ? 'rounded-lg' : undefined}>
       <div className="mb-1.5 flex items-center justify-between">
         <label className="text-[11px] font-medium text-ink-muted">{label}</label>
         {value !== undefined && <span className="text-[11.5px] font-semibold tabular-nums text-ink">{value}</span>}
@@ -242,44 +243,113 @@ function TextStyle({ style, onChange }: { style: TextStyleProps; onChange: (patc
 
 // ── Image ──
 
-const IMAGE_PRESETS: { label: string; patch: Partial<ImageStyleProps> }[] = [
-  { label: 'Original', patch: { brightness: 0, contrast: 0, saturation: 0, blur: 0, grayscale: false, sepia: false, invert: false } },
-  { label: 'Vivid', patch: { brightness: 5, contrast: 20, saturation: 40, grayscale: false, sepia: false, invert: false } },
-  { label: 'Warm', patch: { brightness: 5, contrast: 5, saturation: 10, grayscale: false, sepia: true, invert: false } },
-  { label: 'Mono', patch: { brightness: 0, contrast: 15, saturation: 0, grayscale: true, sepia: false, invert: false } },
-  { label: 'Fade', patch: { brightness: 12, contrast: -25, saturation: -30, grayscale: false, sepia: false, invert: false } },
-]
+function SubHeading({ children }: { children: ReactNode }) {
+  return <p className="-mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-subtle">{children}</p>
+}
 
-function ImageStyle({ style, onChange }: { style: ImageStyleProps; onChange: (patch: Partial<ImageStyleProps>) => void }) {
+/** Two rows of four; the rest behind "See all" */
+const PRESETS_COLLAPSED = 8
+
+function ImageStyle({
+  style,
+  onChange,
+  onCrop,
+  previews,
+}: {
+  style: ImageStyleProps
+  onChange: (patch: Partial<ImageStyleProps>) => void
+  onCrop: () => void
+  previews: string[] | null
+}) {
+  const [showAllPresets, setShowAllPresets] = useState(false)
+  // A look picked from the hidden rows stays visible
+  const activeIndex = IMAGE_PRESETS.findIndex((p) => matchesPreset(style, p))
+  const showAll = showAllPresets || activeIndex >= PRESETS_COLLAPSED
   return (
     <div className="flex flex-col gap-4">
-      <Row label="Presets">
-        <div className="flex flex-wrap gap-1.5">
-          {IMAGE_PRESETS.map((p) => {
-            // Active when every value of the preset matches the current style
-            const isActive = (Object.keys(p.patch) as (keyof ImageStyleProps)[]).every((k) => style[k] === p.patch[k])
+      <button
+        onClick={onCrop}
+        data-panel-anchor="crop"
+        className="group flex w-full items-center gap-3 rounded-xl border border-accent-line bg-accent-soft/60 p-2.5 text-left transition-all hover:bg-accent-soft active:scale-[0.98]"
+      >
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent text-white shadow-accent">
+          <IcCrop className="h-[18px] w-[18px]" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[13px] font-semibold text-ink group-hover:text-accent">Crop image</span>
+          <span className="block text-[11.5px] text-ink-muted">Trim edges or pick a ratio</span>
+        </span>
+        <kbd className="rounded bg-surface px-1.5 text-[10.5px] font-medium text-ink-subtle ring-1 ring-line">C</kbd>
+      </button>
+
+      <Row
+        anchor="filters"
+        label="Filters"
+        value={
+          // Can't fold away the rows holding the active look
+          IMAGE_PRESETS.length > PRESETS_COLLAPSED && activeIndex < PRESETS_COLLAPSED && (
+            <button
+              onClick={() => setShowAllPresets((v) => !v)}
+              aria-expanded={showAll}
+              className="text-[11.5px] font-semibold text-accent hover:underline"
+            >
+              {showAll ? 'Show less' : `See all (${IMAGE_PRESETS.length})`}
+            </button>
+          )
+        }
+      >
+        <div className="grid grid-cols-4 gap-1.5">
+          {IMAGE_PRESETS.slice(0, showAll ? undefined : PRESETS_COLLAPSED).map((p, i) => {
+            const isActive = matchesPreset(style, p)
             return (
               <button
                 key={p.label}
-                onClick={() => onChange(p.patch)}
+                onClick={() => onChange(p.values)}
                 aria-pressed={isActive}
-                className={`rounded-full border px-3 py-1 text-[12px] font-medium transition-all ${
-                  isActive
-                    ? 'border-accent bg-accent text-white shadow-accent'
-                    : 'border-line bg-surface text-ink-muted hover:border-accent-line hover:bg-accent-soft hover:text-accent'
-                }`}
+                title={p.label}
+                className="group flex min-w-0 flex-col items-center gap-1"
               >
-                {p.label}
+                <span
+                  className={`block aspect-square w-full overflow-hidden rounded-lg bg-[repeating-conic-gradient(#eef0ee_0%_25%,#fff_0%_50%)] bg-[length:10px_10px] ring-offset-1 ring-offset-surface transition-all ${
+                    isActive ? 'ring-2 ring-accent' : 'ring-1 ring-line group-hover:ring-accent-line'
+                  }`}
+                >
+                  {previews?.[i] && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={previews[i]} alt="" className="h-full w-full object-cover" />
+                  )}
+                </span>
+                <span className={`w-full truncate text-center text-[10.5px] font-medium ${isActive ? 'text-accent' : 'text-ink-muted'}`}>
+                  {p.label}
+                </span>
               </button>
             )
           })}
         </div>
       </Row>
 
-      <SliderField label="Brightness" value={style.brightness} min={-100} max={100} centered={true} onChange={(brightness) => onChange({ brightness })} />
-      <SliderField label="Contrast" value={style.contrast} min={-100} max={100} centered={true} onChange={(contrast) => onChange({ contrast })} />
-      <SliderField label="Saturation" value={style.saturation} min={-100} max={100} centered={true} onChange={(saturation) => onChange({ saturation })} />
-      <SliderField label="Blur" value={style.blur} min={0} max={100} centered={false} onChange={(blur) => onChange({ blur })} />
+      <SubHeading>Light</SubHeading>
+      <SliderField label="Brightness" value={style.brightness} min={-100} max={100} centered onChange={(brightness) => onChange({ brightness })} />
+      <SliderField label="Contrast" value={style.contrast} min={-100} max={100} centered onChange={(contrast) => onChange({ contrast })} />
+
+      <SubHeading>Color</SubHeading>
+      <SliderField label="Saturation" value={style.saturation} min={-100} max={100} centered onChange={(saturation) => onChange({ saturation })} />
+      <SliderField label="Vibrance" value={style.vibrance} min={-100} max={100} centered onChange={(vibrance) => onChange({ vibrance })} />
+      <SliderField label="Hue" value={style.hue} min={-180} max={180} unit="°" centered onChange={(hue) => onChange({ hue })} />
+
+      <SubHeading>Effects</SubHeading>
+      <SliderField label="Sharpen" value={style.sharpen} min={0} max={100} onChange={(sharpen) => onChange({ sharpen })} />
+      <SliderField label="Blur" value={style.blur} min={0} max={100} onChange={(blur) => onChange({ blur })} />
+      <SliderField label="Grain" value={style.noise} min={0} max={100} onChange={(noise) => onChange({ noise })} />
+      <SliderField
+        label="Pixelate"
+        value={style.pixelate}
+        min={0}
+        max={40}
+        unit="px"
+        // 1px blocks look like the original: jump straight from off to 2
+        onChange={(v) => onChange({ pixelate: v < 2 ? 0 : v })}
+      />
 
       <div className="flex flex-col gap-0.5">
         <Switch label="Grayscale" checked={style.grayscale} onChange={(grayscale) => onChange({ grayscale })} />
@@ -291,7 +361,21 @@ function ImageStyle({ style, onChange }: { style: ImageStyleProps; onChange: (pa
   )
 }
 
-// ── Panel ──
+// ── Drawing ──
+
+function DrawingStyle({ style, onChange }: { style: DrawingStyleProps; onChange: (patch: Partial<DrawingStyleProps>) => void }) {
+  return (
+    <div className="flex flex-col gap-4">
+      <Row label="Color">
+        <ColorPicker value={style.color} onChange={(color) => onChange({ color })} />
+      </Row>
+      {style.hasStroke && (
+        <SliderField label="Thickness" value={style.strokeWidth} min={1} max={80} step={0.5} unit="px" onChange={(strokeWidth) => onChange({ strokeWidth })} />
+      )}
+      <Switch label="Drop shadow" checked={style.shadow} onChange={(shadow) => onChange({ shadow })} />
+    </div>
+  )
+}
 
 // ── Shape ──
 
@@ -312,6 +396,7 @@ const TITLES: Record<ObjectStyleProps['kind'], string> = {
   text: 'Text style',
   image: 'Image adjustments',
   shape: 'Shape style',
+  drawing: 'Drawing',
 }
 
 export default function StylePanel({
@@ -319,11 +404,18 @@ export default function StylePanel({
   onTextChange,
   onImageChange,
   onShapeChange,
+  onDrawingChange,
+  onCrop,
+  imagePreviews,
 }: {
   style: ObjectStyleProps
   onTextChange: (patch: Partial<TextStyleProps>) => void
   onImageChange: (patch: Partial<ImageStyleProps>) => void
   onShapeChange: (patch: Partial<ShapeStyleProps>) => void
+  onDrawingChange: (patch: Partial<DrawingStyleProps>) => void
+  onCrop: () => void
+  /** Thumbnails of the selected image per filter preset */
+  imagePreviews: string[] | null
 }) {
   return (
     <PanelSection
@@ -333,6 +425,8 @@ export default function StylePanel({
           <IcText className="h-3.5 w-3.5" />
         ) : style.kind === 'shape' ? (
           <IcElements className="h-3.5 w-3.5" />
+        ) : style.kind === 'drawing' ? (
+          <IcBrush className="h-3.5 w-3.5" />
         ) : (
           <IcSliders className="h-3.5 w-3.5" />
         )
@@ -343,8 +437,10 @@ export default function StylePanel({
         <TextStyle style={style} onChange={onTextChange} />
       ) : style.kind === 'shape' ? (
         <ShapeStyle style={style} onChange={onShapeChange} />
+      ) : style.kind === 'drawing' ? (
+        <DrawingStyle style={style} onChange={onDrawingChange} />
       ) : (
-        <ImageStyle style={style} onChange={onImageChange} />
+        <ImageStyle style={style} onChange={onImageChange} onCrop={onCrop} previews={imagePreviews} />
       )}
     </PanelSection>
   )

@@ -1,7 +1,7 @@
 import {
   IcUndo, IcRedo, IcFlipH, IcFlipV, IcRotate, IcDuplicate, IcDelete,
   IcFit, IcFill, IcSelect, IcPan, IcBringForward, IcSendBackward,
-  IcBringToFront, IcSendToBack, IcReset, IcLock, IcUnlock, IcEye, IcLogo, IcSidebarRight, IcPlus,
+  IcBringToFront, IcSendToBack, IcReset, IcLock, IcUnlock, IcEye, IcLogo, IcSidebarRight, IcPlus, IcBrush, IcCrop,
 } from '@/components/icons'
 import type { EditorTool } from '../types'
 import { Divider, ToolbarButton, Tooltip } from './ui'
@@ -30,6 +30,9 @@ interface EditorToolbarProps {
   onRotate: () => void
   canReset: boolean
   onReset: () => void
+  /** A single, unlocked image is selected */
+  canCrop: boolean
+  onCrop: () => void
   onFit: () => void
   onFill: () => void
   onDuplicate: () => void
@@ -47,6 +50,7 @@ interface EditorToolbarProps {
 
   onExport: () => void
   onExportPrintArea: (indexes: number[]) => void
+  onCopyImage: (target: 'full' | number) => Promise<void>
   printAreaNames: string[]
   activeAreaIndex: number
   onPreview: () => void
@@ -73,6 +77,8 @@ export default function EditorToolbar({
   onRotate,
   canReset,
   onReset,
+  canCrop,
+  onCrop,
   onFit,
   onFill,
   onDuplicate,
@@ -87,6 +93,7 @@ export default function EditorToolbar({
   previewNeedsMockup,
   onExport,
   onExportPrintArea,
+  onCopyImage,
   printAreaNames,
   activeAreaIndex,
   onPreview,
@@ -114,6 +121,9 @@ export default function EditorToolbar({
           </ToolbarButton>
           <ToolbarButton active={activeTool === 'pan'} onClick={() => onToolChange('pan')} title="Hand tool" shortcut="H">
             <IcPan className={ICON} />
+          </ToolbarButton>
+          <ToolbarButton active={activeTool === 'draw'} onClick={() => onToolChange(activeTool === 'draw' ? 'select' : 'draw')} title="Brush — draw freehand" shortcut="B">
+            <IcBrush className={ICON} />
           </ToolbarButton>
         </div>
 
@@ -146,6 +156,9 @@ export default function EditorToolbar({
         </ToolbarButton>
         <ToolbarButton onClick={onReset} disabled={!canEdit || !canReset} title="Reset to original" shortcut="⇧ R">
           <IcReset className={ICON} />
+        </ToolbarButton>
+        <ToolbarButton onClick={onCrop} disabled={!canCrop} title="Crop image" shortcut="C">
+          <IcCrop className={ICON} />
         </ToolbarButton>
 
         <Divider />
@@ -213,6 +226,7 @@ export default function EditorToolbar({
       <ExportMenu
         onExportDesign={onExport}
         onExportPrintArea={onExportPrintArea}
+        onCopy={onCopyImage}
         printAreas={printAreaNames}
         activeIndex={activeAreaIndex}
       />
